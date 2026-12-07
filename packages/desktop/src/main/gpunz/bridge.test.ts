@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import http from "node:http"
-import type { AddressInfo } from "node:net"
+import net, { type AddressInfo } from "node:net"
 import { type Bridge, startBridge } from "./bridge"
 
 /** A stand-in for the model behind the gateway: records what it was asked and answers as told. */
@@ -57,6 +57,27 @@ const chat = (model = "chat-qwen38") =>
   JSON.stringify({ model, messages: [{ role: "user", content: "hi" }], stream: false })
 
 describe("the local bridge to the rented model", () => {
+  test("waits for a slow model without Node's one-second keepalive probes (#F1)", async () => {
+    // a network that swallows the probes cut every answer that took longer than ~11 s to start
+    const calls: unknown[][] = []
+    const spy = spyOn(net.Socket.prototype, "setKeepAlive").mockImplementation(function (this: net.Socket, ...args) {
+      calls.push(args)
+      return this
+    })
+    try {
+      up = await upstream((_req, res) => setTimeout(() => json(res, 200, { choices: [] }), 300))
+      bridge = await startBridge()
+      bridge.setTarget({ baseUrl: up.url, apiKey: "k", model: "m" })
+      const res = await ask(bridge, "/v1/chat/completions", { method: "POST", body: chat() })
+      expect(res.status).toBe(200)
+      const probes = calls.filter((c) => c[0] === true).map((c) => Number(c[1] ?? 0))
+      expect(probes.length).toBeGreaterThan(0)
+      expect(Math.min(...probes)).toBeGreaterThanOrEqual(60_000)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   test("refuses anyone without its own key, and paths that are not the model's API", async () => {
     bridge = await startBridge()
     expect((await ask(bridge, "/v1/models", {}, "wrong")).status).toBe(401)

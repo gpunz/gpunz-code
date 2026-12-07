@@ -39,6 +39,21 @@ export type BridgeEvents = {
 /** How long a request waits for a server that is being (re)started before it gets an error. */
 const HOLD_MS = 12 * 60_000
 
+/**
+ * Node's own agent starts TCP keepalive probes after 1 s of silence, ten of them a second apart, and drops the
+ * connection when none come back. Some networks swallow those probes (a VPN app, WSL, some home routers): there every
+ * answer the model needed more than ~11 s to start died with «read ETIMEDOUT», and the agent showed «the model server
+ * does not answer» (feedback #F1, 06.12.2026: a slower GPU, 100 such cuts in a row). The bridge waits for the model
+ * with its own timer instead and probes a silent connection only after minutes.
+ */
+const PROBE_AFTER_MS = 5 * 60_000
+/** A connection that sends nothing for this long is given up (a huge prompt on a slow GPU still starts well before). */
+const SILENCE_MS = 20 * 60_000
+const agents = {
+  http: new http.Agent({ keepAlive: true, keepAliveMsecs: PROBE_AFTER_MS }),
+  https: new https.Agent({ keepAlive: true, keepAliveMsecs: PROBE_AFTER_MS }),
+}
+
 export type Bridge = {
   url: string
   key: string
@@ -119,13 +134,14 @@ export async function startBridge(
         headers["content-type"] = "application/json"
         headers["content-length"] = String(body.length)
       }
-      const lib = url.protocol === "http:" ? http : https
+      const plain = url.protocol === "http:"
+      const lib = plain ? http : https
       const started = Date.now()
       let firstByte = 0
       let pieces = 0
       let usageTokens: number | null = null
       let tail = ""
-      const upstream = lib.request(url, { method: req.method, headers, timeout: 3_600_000 }, (up) => {
+      const upstream = lib.request(url, { method: req.method, headers, timeout: SILENCE_MS, agent: plain ? agents.http : agents.https }, (up) => {
         const type = String(up.headers["content-type"] ?? "")
         const status = up.statusCode ?? 502
         // the gateway's own pages (the server is starting, gone, or the tunnel dropped) are HTML
@@ -176,6 +192,8 @@ export async function startBridge(
           resolve("done")
         })
       })
+      // a new socket starts with Node's 1-second probes: move them out of the way before the wait begins
+      upstream.on("socket", (socket) => socket.setKeepAlive(true, PROBE_AFTER_MS))
       upstream.on("timeout", () => upstream.destroy(new Error("timeout")))
       upstream.on("error", (error) => {
         events.log?.("bridge: upstream error", { message: error.message })
