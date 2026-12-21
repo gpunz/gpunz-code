@@ -126,7 +126,13 @@ export type ApiBalance = {
   currency: "RUB" | "USD"
 }
 
-type RequestOptions = { key?: string | null; idempotencyKey?: string; timeoutMs?: number; locale?: string }
+type RequestOptions = {
+  key?: string | null
+  idempotencyKey?: string
+  timeoutMs?: number
+  locale?: string
+  expectedStatus?: number
+}
 
 export async function apiRequest<T>(
   method: "GET" | "POST" | "PATCH" | "DELETE",
@@ -167,6 +173,8 @@ export async function apiRequest<T>(
     if (res.status >= 500 || res.status === 429) throw new GpunzNetworkError(err?.message ?? `HTTP ${res.status}`)
     throw new GpunzApiError(res.status, err?.code ?? "error", err?.message ?? `HTTP ${res.status}`, err?.details)
   }
+  if (options.expectedStatus !== undefined && res.status !== options.expectedStatus)
+    throw new GpunzNetworkError(`HTTP ${res.status}`)
   return data as T
 }
 

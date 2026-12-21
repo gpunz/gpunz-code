@@ -25,9 +25,14 @@ const STORE = "gpunz.reports"
 const REPEAT_MS = 6 * 60 * 60 * 1000
 const PER_DAY = 25
 const BATCH = 10
+const REPORT_BYTES = 256 * 1024
+const DAY_MS = 24 * 60 * 60 * 1000
+const dayOf = (now = Date.now()) => new Date(now).toISOString().slice(0, 10)
 
 let queue: Report[] = []
 let timer: ReturnType<typeof setTimeout> | null = null
+let expiry: ReturnType<typeof setTimeout> | null = null
+let daily = { day: "", n: 0 }
 let retries = 0
 let context: () => Facts = () => ({})
 let log: (message: string, meta?: Record<string, unknown>) => void = () => undefined
@@ -105,48 +110,98 @@ export function describeError(error: unknown): { message: string; stack: string 
 
 const firstFrame = (stack: string) => stack.split("\n").find((l) => l.trim().startsWith("at "))?.trim() ?? ""
 
+function storedCount(day: string) {
+  const raw = getStore(STORE).get("sent") as { day?: string; n?: number } | undefined
+  if (raw?.day === day && typeof raw.n === "number" && Number.isInteger(raw.n) && raw.n >= 0) return raw.n
+}
+
 function takeDaily(now: number): boolean {
-  const store = getStore(STORE)
-  const day = new Date(now).toISOString().slice(0, 10)
-  const raw = store.get("sent") as { day?: string; n?: number } | undefined
-  const n = raw?.day === day && typeof raw.n === "number" ? raw.n : 0
-  if (n >= PER_DAY) return false
-  store.set("sent", { day, n: n + 1 })
+  const day = dayOf(now)
+  if (daily.day !== day && queue.length) clearPendingReports()
+  const saved = storedCount(day) ?? 0
+  const n = Math.max(daily.day === day ? daily.n : 0, saved)
+  if (n >= PER_DAY) {
+    if (saved < n) persist()
+    return false
+  }
+  daily = { day, n: n + 1 }
   return true
 }
 
-const persist = () => getStore(STORE).set("pending", queue.slice(-BATCH))
+function persist() {
+  try {
+    // One write keeps the UTC-day budget and its pending events together, also after a disk outage.
+    getStore(STORE).set({ sent: daily, pending: queue.slice(-PER_DAY) })
+  } catch {
+    // Delivery and the daily cap continue from memory if the file cannot be saved.
+  }
+}
+
+function resetQueue() {
+  if (timer) clearTimeout(timer)
+  if (expiry) clearTimeout(expiry)
+  timer = null
+  expiry = null
+  retries = 0
+  queue = []
+}
+
+/** Switching off reports also forgets the backlog, even when there is no retry scheduled. */
+export function clearPendingReports() {
+  resetQueue()
+  persist()
+}
 
 function schedule(ms = 4_000) {
   if (timer) return
-  timer = setTimeout(() => void flush(), ms)
+  if (!expiry) {
+    expiry = setTimeout(clearPendingReports, DAY_MS - (Date.now() % DAY_MS))
+    expiry.unref?.()
+  }
+  // Keep the reservation until the response arrives. Later errors join the queue behind this batch.
+  const pending = queue
+  timer = setTimeout(async () => {
+    const sent = await flush().catch(() => 0)
+    if (pending !== queue) return // an old response after opt-out cannot touch a new queue or its timer
+    timer = null
+    retries = sent ? 0 : retries + 1
+    if (sent) {
+      queue = queue.slice(sent)
+      if (!queue.length) resetQueue()
+      persist()
+    }
+    if (queue.length && retries <= 3) schedule(retries ? 60_000 * retries : undefined)
+  }, ms)
   timer.unref?.()
 }
 
 async function flush() {
-  timer = null
-  if (!queue.length) return
-  if (!reportsEnabled()) {
-    queue = []
-    persist()
-    return
+  if (!reportsEnabled() || daily.day !== dayOf()) {
+    clearPendingReports()
+    return 0
   }
   const batch = queue.slice(0, BATCH)
+  const body = { install_id: installId(), app: appInfo(), events: batch }
+  // The endpoint limits UTF-8 bytes, including JSON escaping and the envelope.
+  while (batch.length && Buffer.byteLength(JSON.stringify(body)) > REPORT_BYTES) batch.pop()
   try {
-    await apiRequest("POST", "/app/errors", { install_id: installId(), app: appInfo(), events: batch }, { timeoutMs: 15_000 })
-    retries = 0
-  } catch (error) {
-    // offline or the service is busy: what is queued stays (also for the next start); a few tries, then quiet
-    if (error instanceof GpunzNetworkError) {
-      retries += 1
-      if (retries <= 3) schedule(60_000 * retries)
-      return
+    if (batch.length) {
+      const reply = await apiRequest<{ accepted: number }>("POST", "/app/errors", body, {
+        timeoutMs: 15_000,
+        expectedStatus: 202,
+      })
+      if (!Number.isInteger(reply?.accepted) || reply.accepted <= 0 || reply.accepted > batch.length)
+        throw new GpunzNetworkError("Missing report acknowledgment")
+      // A partial receipt does not identify which events succeeded. Replaying would count them twice.
+      if (reply.accepted < batch.length)
+        log("gpunz: error report partially accepted", { accepted: reply.accepted, sent: batch.length })
     }
-    log("gpunz: error report refused", { message: error instanceof Error ? error.message : String(error) })
+  } catch (error) {
+    if (!(error instanceof GpunzApiError)) throw error
+    log("gpunz: error report refused", { message: error.message })
   }
-  queue = queue.slice(batch.length)
-  persist()
-  if (queue.length) schedule()
+  // A single oversized item in a restored queue must not block all subsequent reports.
+  return batch.length || 1
 }
 
 /**
@@ -169,8 +224,8 @@ export function reportError(source: ReportSource, kind: string, error: unknown, 
     const now = Date.now()
     if ((seen.get(signature) ?? 0) > now - REPEAT_MS) return
     if (seen.size > 400) seen.clear()
-    seen.set(signature, now)
     if (!takeDaily(now)) return
+    seen.set(signature, now)
     queue.push(report)
     persist()
     schedule()
@@ -179,12 +234,20 @@ export function reportError(source: ReportSource, kind: string, error: unknown, 
   }
 }
 
-/** Start: what a previous run could not send (it crashed, or was offline) goes out now. */
+/** Only this UTC day's pending reports can survive a restart, and only while reporting is enabled. */
 export function initReports(deps: { log: typeof log }) {
   log = deps.log
+  resetQueue()
+  daily = { day: "", n: 0 }
   try {
+    const day = dayOf()
+    const n = storedCount(day)
+    if (n !== undefined) daily = { day, n }
     const pending = getStore(STORE).get("pending")
-    if (Array.isArray(pending)) queue = (pending as Report[]).filter((r) => r && typeof r.message === "string").slice(-BATCH)
+    if (!Array.isArray(pending) || !pending.length) return
+    if (!reportsEnabled() || n === undefined) return clearPendingReports()
+    queue = (pending as Report[]).filter((r) => r && typeof r.message === "string").slice(-PER_DAY)
+    daily.n = Math.max(n, queue.length)
     if (queue.length) schedule(20_000)
   } catch {
     queue = []
@@ -210,16 +273,25 @@ export async function sendFeedback(
   input: { kind: FeedbackKind; message: string; email: string | null; diagnostics: string | null },
   key: string | null,
 ): Promise<FeedbackResult> {
-  const body = {
-    install_id: installId(),
-    app: appInfo(),
-    kind: input.kind,
-    message: input.message,
-    email: input.email,
-    diagnostics: input.diagnostics ? scrub(input.diagnostics, 110_000) : null,
-  }
-  const post = (k: string | null) => apiRequest<{ id: string }>("POST", "/app/feedback", body, { key: k, timeoutMs: 30_000 })
   try {
+    const body = {
+      install_id: installId(),
+      app: appInfo(),
+      kind: input.kind,
+      message: input.message,
+      email: input.email,
+      diagnostics: input.diagnostics ? scrub(input.diagnostics, 110_000) : null,
+    }
+    const post = async (k: string | null) => {
+      const reply = await apiRequest<{ id: string }>("POST", "/app/feedback", body, {
+        key: k,
+        timeoutMs: 30_000,
+        expectedStatus: 201,
+      })
+      if (typeof reply?.id !== "string" || !/^F[0-9]+$/.test(reply.id))
+        throw new GpunzNetworkError("Missing feedback acknowledgment")
+      return reply
+    }
     try {
       return { ok: true, id: (await post(key)).id }
     } catch (error) {

@@ -126,13 +126,14 @@ exceptions and rejections of the main process and of the window, a window or hel
 server exiting by itself, a launch that failed for a reason the app has no words for. A report is the error's text
 and stack after `scrub()` (keys, tokens, e-mail addresses, the home folder and the user name in paths are cut), the
 app's version, the system, the phase of the session, and an install id the app made up — never the account, a file
-of the project or a request to the model. The same error goes out once in six hours, at most twenty-five reports a
-day leave a computer, network failures are not reported at all, and the person can turn the whole thing off
-(«Help and feedback» → «Send error reports»). Development and beta builds send nothing (`GPUNZ_REPORTS=1` to test).
+of the project or a request to the model. During a session the app ignores repeats of the same error for six hours
+and skips network failures. It queues up to 25 reports per UTC day. Unsent reports can survive a restart until the
+end of that day. Turning off «Help and feedback» → «Send error reports» clears the queue and stops retries.
+Development and beta builds send nothing (`GPUNZ_REPORTS=1` to test).
 
 «Help and feedback» (`src/renderer/gpunz/help.tsx`) posts to `/app/feedback` when the person presses «Send»: the
 text, the kind (problem, idea, feedback), the account if signed in and — only with the box ticked — the end of the
-app's log, scrubbed the same way.
+app's log, scrubbed the same way. The app confirms delivery only after the server returns a feedback number.
 
 The renderer is built without minification on purpose: a reported stack then names real functions.
 

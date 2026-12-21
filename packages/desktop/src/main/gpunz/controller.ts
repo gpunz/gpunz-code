@@ -7,7 +7,7 @@ import { type ApiTemplate, api, GpunzApiError, GpunzNetworkError, isSiteUrl, REP
 import { type Bridge, startBridge } from "./bridge"
 import { customModel, mergeCatalog, validModelName } from "./catalog"
 import { newerRelease } from "./release"
-import { reportError, sendFeedback, setReportContext } from "./reports"
+import { clearPendingReports, reportError, sendFeedback, setReportContext } from "./reports"
 import { createSession, type Session } from "./session"
 import {
   CUSTOM_MODEL_ID,
@@ -389,6 +389,7 @@ export async function createGpunz(deps: { logger: Logger; startAgent: AgentStart
   handle("gpunz-refresh", () => refreshAccount())
   handle("gpunz-set-settings", async (patch: Partial<GpunzSettings>) => {
     settings = saveSettings(patch)
+    if (!settings.errorReports) clearPendingReports()
     if (patch.idleStopMinutes !== undefined) await live.setIdleStop(settings.idleStopMinutes)
     emit()
     return settings
