@@ -31,7 +31,7 @@ jobs:
             flag: --win --x64
             bun: ""
           - name: mac-arm64
-            host: macos-26
+            host: macos-15
             flag: --mac --arm64
             bun: --os=darwin --cpu=arm64
           - name: mac-x64
